@@ -7,14 +7,14 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import f1_score, precision_score, recall_score
 from sklearn.pipeline import Pipeline
 
-# Resolve project root and module directory from __file__ for any-cwd execution
+# Resolve project root from __file__ for any-cwd execution and consistent pickle paths
 CURRENT_DIR = Path(__file__).resolve().parent
 BASE_DIR = CURRENT_DIR.parent
-if str(CURRENT_DIR) not in sys.path:
-    sys.path.insert(0, str(CURRENT_DIR))
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
 
-from load_data import load_transactions, sample_balanced_subset
-from preprocessing import build_preprocessor, split_features_target
+from member1_model.load_data import load_transactions, sample_balanced_subset
+from member1_model.preprocessing import build_preprocessor, split_features_target
 
 DATA_PATH = BASE_DIR / "dataset" / "transactions.csv"
 MODELS_DIR = BASE_DIR / "models"

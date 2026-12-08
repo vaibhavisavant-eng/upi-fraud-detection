@@ -1,49 +1,75 @@
-"""Simplified single-page Streamlit Fraud Checker for PaySim transactions."""
+"""UPI FraudShield — Streamlit UI entrypoint (UI layer only)."""
 
-import math
+from datetime import datetime, timezone
 from pathlib import Path
-import joblib
+import sys
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-# Resolve project paths from __file__ so the app runs from any working directory
 CURRENT_DIR = Path(__file__).resolve().parent
 BASE_DIR = CURRENT_DIR.parent
-MODEL_PATH = BASE_DIR / "models" / "fraud_model.pkl"
+ANALYSIS_RESULTS_DIR = BASE_DIR / "member4_analysis" / "results"
+EVAL_RESULTS_DIR = BASE_DIR / "member2_evaluation" / "results"
 
-# Exact model input columns required by the trained pipeline
-FEATURE_COLUMNS = [
-    "step",
-    "type",
-    "amount",
-    "oldbalanceOrg",
-    "newbalanceOrig",
-    "oldbalanceDest",
-    "newbalanceDest",
-]
-TRANSACTION_TYPES = ["PAYMENT", "TRANSFER", "CASH_OUT", "DEBIT", "CASH_IN"]
-FRAUD_THRESHOLD = 0.5
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
 
-# One-click sample presets matching PaySim schema
-LEGITIMATE_SAMPLE = {
-    "step": 10,
-    "type": "PAYMENT",
-    "amount": 1200.0,
-    "oldbalanceOrg": 15000.0,
-    "newbalanceOrig": 13800.0,
-    "oldbalanceDest": 0.0,
-    "newbalanceDest": 0.0,
+from member3_interface.db import load_history, save_payment_record, save_screenshot
+from member3_interface.model_loader import (
+    MODEL_PATH,
+    load_fraud_model,
+    predict_batch,
+    predict_single_probability,
+    validate_batch_dataframe,
+)
+from member3_interface.upi_rules import (
+    FEATURE_COLUMNS,
+    FRAUD_PROB_THRESHOLD,
+    PAYMENT_TYPE_MAP,
+    build_model_row,
+    build_reasons,
+    compute_verdict,
+    evaluate_rule_flags,
+    generate_transaction_id,
+    validate_payment_form,
+)
+
+# Neutral sample presets (no real payment app branding)
+SAFE_PRESET = {
+    "payer_name": "Aarav Mehta",
+    "payer_upi": "aarav@okicici",
+    "payee_name": "FreshMart Groceries",
+    "payee_upi": "freshmart@okaxis",
+    "amount": 500.0,
+    "note": "Weekly groceries",
+    "payment_type": "Pay merchant",
+    "sender_balance": 10000.0,
+    "receiver_balance": 0.0,
 }
 
-FRAUD_SAMPLE = {
-    "step": 250,
-    "type": "TRANSFER",
+HIGH_RISK_PRESET = {
+    "payer_name": "Riya Sharma",
+    "payer_upi": "riya@oksbi",
+    "payee_name": "Unknown Account",
+    "payee_upi": "alert99@ybl",
     "amount": 250000.0,
-    "oldbalanceOrg": 250000.0,
-    "newbalanceOrig": 0.0,
-    "oldbalanceDest": 0.0,
-    "newbalanceDest": 0.0,
+    "note": "Account verification transfer",
+    "payment_type": "Send to person",
+    "sender_balance": 250000.0,
+    "receiver_balance": 0.0,
+}
+
+REVIEW_PRESET = {
+    "payer_name": "Kabir Verma",
+    "payer_upi": "kabir@paytm",
+    "payee_name": "Helpdesk Desk",
+    "payee_upi": "desk24@ibl",
+    "amount": 1500.0,
+    "note": "KYC urgent update fee",
+    "payment_type": "Pay merchant",
+    "sender_balance": 12000.0,
+    "receiver_balance": 0.0,
 }
 
 CUSTOM_CSS = """
@@ -53,14 +79,14 @@ CUSTOM_CSS = """
 }
 .hero-banner {
     background: linear-gradient(135deg, #0F2942 0%, #134E4A 100%);
-    border: 1px solid rgba(20, 184, 166, 0.35);
+    border: 1px solid rgba(20, 184, 166, 0.40);
     border-radius: 14px;
     padding: 1.25rem 1.75rem;
-    margin-bottom: 1.25rem;
+    margin-bottom: 1.15rem;
 }
 .hero-banner h1 {
-    margin: 0 0 0.3rem 0;
-    font-size: 1.7rem;
+    margin: 0 0 0.25rem 0;
+    font-size: 1.85rem;
     color: #F0F4F8;
 }
 .hero-banner p {
@@ -74,191 +100,109 @@ CUSTOM_CSS = """
     border-radius: 12px;
     padding: 0.85rem 1rem;
 }
-.result-card {
+.receipt-card {
+    background-color: #162038;
     border-radius: 14px;
-    padding: 1.25rem 1.5rem;
-    margin: 0.9rem 0 1rem 0;
+    padding: 1.35rem 1.5rem;
+    margin-top: 0.75rem;
 }
-.result-legit {
-    background: linear-gradient(135deg, rgba(16, 185, 129, 0.16), rgba(20, 184, 166, 0.08));
+.receipt-safe {
     border: 2px solid #10B981;
 }
-.result-fraud {
-    background: linear-gradient(135deg, rgba(239, 68, 68, 0.20), rgba(185, 28, 28, 0.10));
+.receipt-review {
+    border: 2px solid #F59E0B;
+}
+.receipt-high-risk {
     border: 2px solid #EF4444;
 }
-.result-title-legit {
+.verdict-badge {
+    display: inline-block;
+    padding: 0.35rem 0.9rem;
+    border-radius: 999px;
+    font-weight: 800;
+    font-size: 1.05rem;
+    letter-spacing: 0.04em;
+    margin-bottom: 0.65rem;
+}
+.badge-safe {
+    background-color: rgba(16, 185, 129, 0.22);
     color: #34D399;
-    font-size: 1.65rem;
-    font-weight: 800;
-    margin: 0 0 0.25rem 0;
+    border: 1px solid #10B981;
 }
-.result-title-fraud {
+.badge-review {
+    background-color: rgba(245, 158, 11, 0.22);
+    color: #FBBF24;
+    border: 1px solid #F59E0B;
+}
+.badge-high-risk {
+    background-color: rgba(239, 68, 68, 0.22);
     color: #F87171;
-    font-size: 1.65rem;
-    font-weight: 800;
-    margin: 0 0 0.25rem 0;
+    border: 1px solid #EF4444;
 }
-.result-subtitle {
+.receipt-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.65rem 1.25rem;
+    margin-top: 0.5rem;
     color: #E2E8F0;
-    font-size: 1.02rem;
-    margin: 0;
+    font-size: 0.95rem;
+}
+.receipt-label {
+    color: #94A3B8;
+    font-size: 0.82rem;
+    display: block;
 }
 </style>
 """
 
 
-@st.cache_resource
-def load_fraud_model(model_path: Path):
-    """Load and cache the trained sklearn fraud detection pipeline."""
-    if not model_path.exists():
-        return None
-    return joblib.load(model_path)
-
-
-def init_single_input_state() -> None:
-    """Initialize session state keys for single-transaction inputs."""
+def init_form_state() -> None:
+    """Initialize session state keys for Check Payment inputs."""
     defaults = {
-        "fd_step": 1,
-        "fd_type": "PAYMENT",
-        "fd_amount": 1000.0,
-        "fd_oldbalanceOrg": 5000.0,
-        "fd_newbalanceOrig": 4000.0,
-        "fd_oldbalanceDest": 0.0,
-        "fd_newbalanceDest": 0.0,
+        "cp_payer_name": SAFE_PRESET["payer_name"],
+        "cp_payer_upi": SAFE_PRESET["payer_upi"],
+        "cp_payee_name": SAFE_PRESET["payee_name"],
+        "cp_payee_upi": SAFE_PRESET["payee_upi"],
+        "cp_amount": SAFE_PRESET["amount"],
+        "cp_note": SAFE_PRESET["note"],
+        "cp_payment_type": SAFE_PRESET["payment_type"],
+        "cp_sender_balance": SAFE_PRESET["sender_balance"],
+        "cp_receiver_balance": SAFE_PRESET["receiver_balance"],
     }
-    for key, value in defaults.items():
+    for key, val in defaults.items():
         if key not in st.session_state:
-            st.session_state[key] = value
+            st.session_state[key] = val
 
 
-def apply_sample_to_state(sample: dict) -> None:
-    """Populate single-transaction input widgets from a sample preset."""
-    st.session_state["fd_step"] = int(sample["step"])
-    st.session_state["fd_type"] = str(sample["type"])
-    st.session_state["fd_amount"] = float(sample["amount"])
-    st.session_state["fd_oldbalanceOrg"] = float(sample["oldbalanceOrg"])
-    st.session_state["fd_newbalanceOrig"] = float(sample["newbalanceOrig"])
-    st.session_state["fd_oldbalanceDest"] = float(sample["oldbalanceDest"])
-    st.session_state["fd_newbalanceDest"] = float(sample["newbalanceDest"])
+def apply_preset(preset: dict) -> None:
+    """Populate Check Payment widgets from a preset dict."""
+    st.session_state["cp_payer_name"] = preset["payer_name"]
+    st.session_state["cp_payer_upi"] = preset["payer_upi"]
+    st.session_state["cp_payee_name"] = preset["payee_name"]
+    st.session_state["cp_payee_upi"] = preset["payee_upi"]
+    st.session_state["cp_amount"] = float(preset["amount"])
+    st.session_state["cp_note"] = preset["note"]
+    st.session_state["cp_payment_type"] = preset["payment_type"]
+    st.session_state["cp_sender_balance"] = float(preset["sender_balance"])
+    st.session_state["cp_receiver_balance"] = float(preset["receiver_balance"])
 
 
-def validate_single_transaction(row: dict) -> list[str]:
-    """Validate single-transaction inputs before prediction."""
-    errors: list[str] = []
-
-    for field in FEATURE_COLUMNS:
-        value = row.get(field)
-        if value is None or (isinstance(value, str) and not value.strip()):
-            errors.append(f"Missing required input for `{field}`.")
-        elif isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
-            errors.append(f"`{field}` must be a finite number.")
-
-    if errors:
-        return errors
-
-    tx_type = str(row["type"])
-    if tx_type not in TRANSACTION_TYPES:
-        errors.append(f"`type` must be one of: {', '.join(TRANSACTION_TYPES)}.")
-
-    try:
-        if int(row["step"]) < 1:
-            errors.append("`step` must be an integer >= 1.")
-    except (TypeError, ValueError):
-        errors.append("`step` must be a valid integer.")
-
-    numeric_fields = [
-        "amount",
-        "oldbalanceOrg",
-        "newbalanceOrig",
-        "oldbalanceDest",
-        "newbalanceDest",
-    ]
-    for field in numeric_fields:
-        try:
-            num_val = float(row[field])
-        except (TypeError, ValueError):
-            errors.append(f"`{field}` must be a valid number.")
-            continue
-        if math.isnan(num_val) or math.isinf(num_val):
-            errors.append(f"`{field}` must be a finite number.")
-        elif num_val < 0:
-            errors.append(f"`{field}` cannot be negative.")
-        elif field == "amount" and num_val == 0:
-            errors.append("`amount` must be greater than zero.")
-
-    return errors
-
-
-def validate_batch_dataframe(batch_df: pd.DataFrame) -> list[str]:
-    """Validate uploaded CSV columns and contents before batch prediction."""
-    errors: list[str] = []
-    missing_cols = [col for col in FEATURE_COLUMNS if col not in batch_df.columns]
-    if missing_cols:
-        errors.append(f"Missing required columns: {', '.join(missing_cols)}")
-        return errors
-
-    if batch_df.empty:
-        errors.append("Uploaded CSV contains no rows.")
-        return errors
-
-    if batch_df[FEATURE_COLUMNS].isnull().any().any():
-        errors.append("Uploaded CSV contains missing values in required columns.")
-
-    return errors
-
-
-def explain_risk_reasons(row: dict, fraud_prob: float) -> list[str]:
-    """Return 2 to 3 plain-language risk or safety reasons for a transaction."""
-    risk_reasons: list[str] = []
-    safe_reasons: list[str] = []
-
-    tx_type = str(row["type"])
-    amount = float(row["amount"])
-    old_org = float(row["oldbalanceOrg"])
-    new_orig = float(row["newbalanceOrig"])
-    old_dest = float(row["oldbalanceDest"])
-    new_dest = float(row["newbalanceDest"])
-
-    if old_org > 0 and new_orig == 0:
-        risk_reasons.append("Sender balance drained to zero")
-    elif new_orig > 0:
-        safe_reasons.append("Sender retained a positive balance after transaction")
-
-    if old_dest == 0:
-        risk_reasons.append("Receiver had zero balance before")
-    else:
-        safe_reasons.append("Receiver account had an existing balance")
-
-    if tx_type in ("TRANSFER", "CASH_OUT"):
-        risk_reasons.append(f"High-risk transaction channel ({tx_type})")
-    else:
-        safe_reasons.append(f"Lower-risk transaction channel ({tx_type})")
-
-    if amount > 0 and abs(amount - old_org) < 1e-6:
-        risk_reasons.append("Transaction amount matches full sender balance")
-    if amount > 0 and new_dest == old_dest and tx_type in ("TRANSFER", "CASH_OUT"):
-        risk_reasons.append("Receiver balance did not increase after transfer")
-    if amount >= 100_000:
-        risk_reasons.append("Unusually large transaction amount")
-    elif amount < 50_000:
-        safe_reasons.append("Transaction amount is within typical range")
-
-    ordered = (risk_reasons + safe_reasons) if fraud_prob >= FRAUD_THRESHOLD else (safe_reasons + risk_reasons)
-    return ordered[:3]
-
-
-def build_probability_gauge(fraud_prob: float) -> go.Figure:
-    """Create a Plotly gauge figure displaying fraud probability (0-100%)."""
+def build_probability_gauge(fraud_prob: float, verdict: str) -> go.Figure:
+    """Create Plotly gauge for ML fraud probability."""
     pct = round(float(fraud_prob) * 100.0, 2)
-    bar_color = "#EF4444" if fraud_prob >= FRAUD_THRESHOLD else "#14B8A6"
+    if verdict == "HIGH RISK":
+        bar_color = "#EF4444"
+    elif verdict == "REVIEW":
+        bar_color = "#F59E0B"
+    else:
+        bar_color = "#14B8A6"
 
     fig = go.Figure(
         go.Indicator(
             mode="gauge+number",
             value=pct,
-            number={"suffix": "%", "font": {"color": "#F0F4F8", "size": 34}},
-            title={"text": "Fraud Probability", "font": {"color": "#CBD5E1", "size": 15}},
+            number={"suffix": "%", "font": {"color": "#F0F4F8", "size": 32}},
+            title={"text": "ML Fraud Probability", "font": {"color": "#CBD5E1", "size": 14}},
             gauge={
                 "axis": {"range": [0, 100], "tickcolor": "#94A3B8"},
                 "bar": {"color": bar_color},
@@ -273,229 +217,336 @@ def build_probability_gauge(fraud_prob: float) -> go.Figure:
                 "threshold": {
                     "line": {"color": "#F8FAFC", "width": 3},
                     "thickness": 0.75,
-                    "value": 50,
+                    "value": FRAUD_PROB_THRESHOLD * 100,
                 },
             },
         )
     )
     fig.update_layout(
-        height=250,
-        margin=dict(l=20, r=20, t=45, b=10),
+        height=240,
+        margin=dict(l=20, r=20, t=42, b=10),
         paper_bgcolor="rgba(0,0,0,0)",
         font={"color": "#F0F4F8"},
     )
     return fig
 
 
-def render_result_card(row: dict, fraud_prob: float) -> None:
-    """Render large verdict card, percentage, Plotly gauge, and 2-3 risk reasons."""
-    is_fraud = fraud_prob >= FRAUD_THRESHOLD
-    pct = fraud_prob * 100.0
-    reasons = explain_risk_reasons(row, fraud_prob)
-
-    card_cls = "result-fraud" if is_fraud else "result-legit"
-    title_cls = "result-title-fraud" if is_fraud else "result-title-legit"
-    verdict_text = "FRAUD ALERT" if is_fraud else "LEGITIMATE TRANSACTION"
+def render_receipt_card(
+    payer_name: str,
+    payer_upi: str,
+    payee_name: str,
+    payee_upi: str,
+    amount: float,
+    transaction_id: str,
+    timestamp: str,
+    verdict: str,
+    ml_prob: float,
+    reasons: list[str],
+) -> None:
+    """Render receipt-style verdict card, Plotly gauge, and risk reasons."""
+    border_cls = {
+        "SAFE": "receipt-safe",
+        "REVIEW": "receipt-review",
+        "HIGH RISK": "receipt-high-risk",
+    }[verdict]
+    badge_cls = {
+        "SAFE": "badge-safe",
+        "REVIEW": "badge-review",
+        "HIGH RISK": "badge-high-risk",
+    }[verdict]
 
     st.markdown(
         f"""
-        <div class="result-card {card_cls}">
-            <div class="{title_cls}">{verdict_text}</div>
-            <p class="result-subtitle">
-                Fraud Probability: <strong>{pct:.2f}%</strong> (Threshold: 50.00%)
-            </p>
+        <div class="receipt-card {border_cls}">
+            <span class="verdict-badge {badge_cls}">{verdict}</span>
+            <div class="receipt-grid">
+                <div><span class="receipt-label">Paid by</span><strong>{payer_name}</strong> ({payer_upi})</div>
+                <div><span class="receipt-label">Paid to</span><strong>{payee_name}</strong> ({payee_upi})</div>
+                <div><span class="receipt-label">Amount</span><strong>{amount:,.2f}</strong></div>
+                <div><span class="receipt-label">Transaction ID</span><code>{transaction_id}</code></div>
+                <div><span class="receipt-label">Date & Time</span>{timestamp}</div>
+                <div><span class="receipt-label">ML Fraud Probability</span><strong>{ml_prob * 100:.2f}%</strong></div>
+            </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    gauge_col, reason_col = st.columns([1.15, 1])
+    gauge_col, reason_col = st.columns([1.1, 1])
     with gauge_col:
-        st.plotly_chart(build_probability_gauge(fraud_prob), width="stretch")
+        st.plotly_chart(build_probability_gauge(ml_prob, verdict), width="stretch")
     with reason_col:
-        st.markdown("#### Key Risk Reasons")
+        st.markdown("#### Risk Assessment Reasons")
         for reason in reasons:
             st.markdown(f"- {reason}")
 
-
-def predict_batch(model, df: pd.DataFrame) -> pd.DataFrame:
-    """Run fraud probability and label prediction for every row in a DataFrame."""
-    probs = model.predict_proba(df[FEATURE_COLUMNS])[:, 1]
-    result_df = df.copy()
-    result_df["fraud_probability"] = probs.round(4)
-    result_df["prediction"] = [
-        "FRAUD ALERT" if p >= FRAUD_THRESHOLD else "LEGITIMATE TRANSACTION" for p in probs
-    ]
-    return result_df
+    st.caption("Simulated check, not a real payment")
 
 
-def build_sample_csv_bytes() -> bytes:
-    """Generate downloadable sample CSV bytes with legitimate and fraud rows."""
-    sample_df = pd.DataFrame(
-        [
-            LEGITIMATE_SAMPLE,
-            FRAUD_SAMPLE,
-            {
-                "step": 142,
-                "type": "CASH_OUT",
-                "amount": 180000.0,
-                "oldbalanceOrg": 180000.0,
-                "newbalanceOrig": 0.0,
-                "oldbalanceDest": 50000.0,
-                "newbalanceDest": 230000.0,
-            },
-        ]
-    )[FEATURE_COLUMNS]
-    return sample_df.to_csv(index=False).encode("utf-8")
+def render_check_payment_tab(model) -> None:
+    """Render Check Payment form, validation, receipt card, and DB save."""
+    init_form_state()
 
+    p1, p2, p3 = st.columns(3)
+    p1.button("Load Safe Example", on_click=apply_preset, args=(SAFE_PRESET,), width="stretch")
+    p2.button("Load Drained Transfer", on_click=apply_preset, args=(HIGH_RISK_PRESET,), width="stretch")
+    p3.button("Load KYC Urgent Note", on_click=apply_preset, args=(REVIEW_PRESET,), width="stretch")
 
-def render_single_tab(model) -> None:
-    """Render centered single-transaction form, sample buttons, and result card."""
-    init_single_input_state()
-
-    _, center_col, _ = st.columns([0.8, 2.4, 0.8])
-    with center_col:
-        with st.container(border=True):
-            btn_col1, btn_col2 = st.columns(2)
-            btn_col1.button(
-                "Load Legitimate Example",
-                on_click=apply_sample_to_state,
-                args=(LEGITIMATE_SAMPLE,),
-                width="stretch",
-            )
-            btn_col2.button(
-                "Load Fraud Example",
-                on_click=apply_sample_to_state,
-                args=(FRAUD_SAMPLE,),
-                width="stretch",
-            )
-
-            with st.form("fraud_checker_form"):
-                col1, col2 = st.columns(2)
-                with col1:
-                    tx_type = st.selectbox("type", TRANSACTION_TYPES, key="fd_type")
-                    amount = st.number_input("amount", step=100.0, format="%.2f", key="fd_amount")
-                    old_org = st.number_input(
-                        "oldbalanceOrg (sender old balance)",
-                        step=100.0,
-                        format="%.2f",
-                        key="fd_oldbalanceOrg",
-                    )
-                    step = st.number_input("step (time step >= 1)", min_value=1, step=1, key="fd_step")
-                with col2:
-                    new_orig = st.number_input(
-                        "newbalanceOrig (sender new balance)",
-                        step=100.0,
-                        format="%.2f",
-                        key="fd_newbalanceOrig",
-                    )
-                    old_dest = st.number_input(
-                        "oldbalanceDest (receiver old balance)",
-                        step=100.0,
-                        format="%.2f",
-                        key="fd_oldbalanceDest",
-                    )
-                    new_dest = st.number_input(
-                        "newbalanceDest (receiver new balance)",
-                        step=100.0,
-                        format="%.2f",
-                        key="fd_newbalanceDest",
-                    )
-
-                submitted = st.form_submit_button(
-                    "Check Transaction",
-                    type="primary",
-                    width="stretch",
+    with st.container(border=True):
+        with st.form("check_payment_form"):
+            c1, c2 = st.columns(2)
+            with c1:
+                payer_name = st.text_input("Payer Name", key="cp_payer_name")
+                payer_upi = st.text_input("Payer UPI ID (name@handle)", key="cp_payer_upi")
+                payment_type = st.selectbox(
+                    "Payment Type",
+                    list(PAYMENT_TYPE_MAP.keys()),
+                    key="cp_payment_type",
+                )
+                sender_balance = st.number_input(
+                    "Sender Balance Before Payment",
+                    step=100.0,
+                    format="%.2f",
+                    key="cp_sender_balance",
+                )
+            with c2:
+                payee_name = st.text_input("Payee Name", key="cp_payee_name")
+                payee_upi = st.text_input("Payee UPI ID (name@handle)", key="cp_payee_upi")
+                amount = st.number_input("Amount", step=100.0, format="%.2f", key="cp_amount")
+                receiver_balance = st.number_input(
+                    "Receiver Balance (optional, default 0)",
+                    step=100.0,
+                    format="%.2f",
+                    key="cp_receiver_balance",
                 )
 
-        if not submitted:
-            return
+            note = st.text_input("Payment Note (optional)", key="cp_note")
+            screenshot_file = st.file_uploader(
+                "Attach Screenshot (optional, PNG/JPG — preview & archive only, no OCR)",
+                type=["png", "jpg", "jpeg"],
+                key="cp_screenshot",
+            )
+            if screenshot_file is not None:
+                st.image(screenshot_file, caption="Attached Screenshot Preview", width=280)
 
-        if model is None:
-            st.warning(f"Model file not found at `{MODEL_PATH}`. Run `member1_model/train.py` first.")
-            return
+            submitted = st.form_submit_button("Check Payment", type="primary", width="stretch")
 
-        row = {
-            "step": step,
-            "type": tx_type,
-            "amount": amount,
-            "oldbalanceOrg": old_org,
-            "newbalanceOrig": new_orig,
-            "oldbalanceDest": old_dest,
-            "newbalanceDest": new_dest,
-        }
-        errors = validate_single_transaction(row)
-        if errors:
-            for err in errors:
-                st.error(err)
-            return
+    if not submitted:
+        return
 
-        clean_row = {
-            "step": int(row["step"]),
-            "type": str(row["type"]),
-            "amount": float(row["amount"]),
-            "oldbalanceOrg": float(row["oldbalanceOrg"]),
-            "newbalanceOrig": float(row["newbalanceOrig"]),
-            "oldbalanceDest": float(row["oldbalanceDest"]),
-            "newbalanceDest": float(row["newbalanceDest"]),
-        }
-        input_df = pd.DataFrame([clean_row], columns=FEATURE_COLUMNS)
-        fraud_prob = float(model.predict_proba(input_df)[0][1])
-        render_result_card(clean_row, fraud_prob)
-
-
-def render_batch_tab(model) -> None:
-    """Render CSV batch upload, validation, prediction table, and download button."""
-    st.download_button(
-        label="Download sample CSV",
-        data=build_sample_csv_bytes(),
-        file_name="sample_transactions.csv",
-        mime="text/csv",
+    errors, warnings = validate_payment_form(
+        payer_name=payer_name,
+        payer_upi=payer_upi,
+        payee_name=payee_name,
+        payee_upi=payee_upi,
+        amount=amount,
+        payment_label=payment_type,
+        sender_balance=sender_balance,
+        receiver_balance=receiver_balance,
     )
-
-    uploaded_file = st.file_uploader("Upload transactions CSV", type=["csv"])
-    if uploaded_file is None:
-        return
-
-    try:
-        batch_df = pd.read_csv(uploaded_file)
-    except Exception as exc:
-        st.error(f"Could not read uploaded CSV: {exc}")
-        return
-
-    batch_errors = validate_batch_dataframe(batch_df)
-    if batch_errors:
-        for err in batch_errors:
+    for warn in warnings:
+        st.warning(warn)
+    if errors:
+        for err in errors:
             st.error(err)
         return
 
     if model is None:
-        st.warning(f"Model file not found at `{MODEL_PATH}`. Run `member1_model/train.py` first.")
+        st.warning(f"Trained model not found at `{MODEL_PATH}`. Run training first.")
+        return
+
+    model_row = build_model_row(payment_type, float(amount), float(sender_balance), float(receiver_balance))
+    ml_prob = predict_single_probability(model, model_row)
+    flags = evaluate_rule_flags(payer_upi, payee_upi, float(amount), float(sender_balance), note)
+    verdict = compute_verdict(ml_prob, flags)
+    reasons = build_reasons(ml_prob, model_row, flags)
+
+    txn_id = generate_transaction_id()
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    screenshot_path = save_screenshot(screenshot_file, txn_id)
+
+    save_payment_record(
+        transaction_id=txn_id,
+        payer_name=payer_name,
+        payer_upi=payer_upi,
+        payee_name=payee_name,
+        payee_upi=payee_upi,
+        payment_type=payment_type,
+        mapped_type=model_row["type"],
+        amount=float(amount),
+        note=note,
+        sender_balance=float(sender_balance),
+        receiver_balance=float(receiver_balance),
+        fraud_probability=ml_prob,
+        rule_flags=flags,
+        verdict=verdict,
+        screenshot_path=screenshot_path,
+        timestamp=timestamp,
+    )
+
+    render_receipt_card(
+        payer_name=payer_name.strip(),
+        payer_upi=payer_upi.strip(),
+        payee_name=payee_name.strip(),
+        payee_upi=payee_upi.strip(),
+        amount=float(amount),
+        transaction_id=txn_id,
+        timestamp=timestamp,
+        verdict=verdict,
+        ml_prob=ml_prob,
+        reasons=reasons,
+    )
+
+
+def build_sample_csv_bytes() -> bytes:
+    """Create a downloadable sample CSV with the 7 raw PaySim columns."""
+    rows = [
+        build_model_row("Pay merchant", 500.0, 10000.0, 0.0),
+        build_model_row("Send to person", 250000.0, 250000.0, 0.0),
+        build_model_row("Cash withdrawal", 180000.0, 180000.0, 50000.0),
+    ]
+    return pd.DataFrame(rows, columns=FEATURE_COLUMNS).to_csv(index=False).encode("utf-8")
+
+
+def render_bulk_check_tab(model) -> None:
+    """Render CSV upload, column validation, results table, and download button."""
+    st.subheader("Bulk CSV Transaction Check")
+    st.download_button(
+        label="Download sample CSV",
+        data=build_sample_csv_bytes(),
+        file_name="sample_upi_batch.csv",
+        mime="text/csv",
+    )
+
+    uploaded_csv = st.file_uploader("Upload transactions CSV", type=["csv"], key="bulk_csv_uploader")
+    if uploaded_csv is None:
+        return
+
+    try:
+        batch_df = pd.read_csv(uploaded_csv)
+    except Exception as exc:
+        st.error(f"Could not read CSV file: {exc}")
+        return
+
+    errors = validate_batch_dataframe(batch_df)
+    if errors:
+        for err in errors:
+            st.error(err)
+        return
+
+    if model is None:
+        st.warning(f"Trained model not found at `{MODEL_PATH}`.")
         return
 
     result_df = predict_batch(model, batch_df)
-    fraud_count = int((result_df["prediction"] == "FRAUD ALERT").sum())
-    legit_count = len(result_df) - fraud_count
+    high_risk_count = int((result_df["verdict"] == "HIGH RISK").sum())
+    safe_count = len(result_df) - high_risk_count
 
-    b1, b2, b3 = st.columns(3)
-    b1.metric("Rows Processed", f"{len(result_df):,}")
-    b2.metric("Legitimate", f"{legit_count:,}")
-    b3.metric("Fraud Alerts", f"{fraud_count:,}")
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Rows Checked", f"{len(result_df):,}")
+    m2.metric("SAFE", f"{safe_count:,}")
+    m3.metric("HIGH RISK", f"{high_risk_count:,}")
 
     st.dataframe(result_df, width="stretch")
-
     st.download_button(
-        label="Download predictions CSV",
+        label="Download Results CSV",
         data=result_df.to_csv(index=False).encode("utf-8"),
-        file_name="fraud_predictions.csv",
+        file_name="upi_fraudshield_results.csv",
         mime="text/csv",
     )
 
 
+def render_history_tab() -> None:
+    """Render SQLite payment check history with verdict filter and download."""
+    st.subheader("Payment Check History")
+    verdict_filter = st.selectbox("Filter by Verdict", ["All", "HIGH RISK", "REVIEW", "SAFE"])
+    history_df = load_history(verdict_filter)
+
+    if history_df.empty:
+        st.info("No matching records found in history yet.")
+        return
+
+    h1, h2, h3, h4 = st.columns(4)
+    h1.metric("Records Shown", f"{len(history_df):,}")
+    h2.metric("HIGH RISK", f"{int((history_df['verdict'] == 'HIGH RISK').sum()):,}")
+    h3.metric("REVIEW", f"{int((history_df['verdict'] == 'REVIEW').sum()):,}")
+    h4.metric("SAFE", f"{int((history_df['verdict'] == 'SAFE').sum()):,}")
+
+    st.dataframe(history_df, width="stretch")
+    st.download_button(
+        label="Download History CSV",
+        data=history_df.to_csv(index=False).encode("utf-8"),
+        file_name="upi_fraudshield_history.csv",
+        mime="text/csv",
+    )
+
+
+def load_csv_safe(csv_path: Path, label: str) -> pd.DataFrame | None:
+    """Read CSV safely, displaying a non-fatal warning if missing."""
+    if not csv_path.exists():
+        st.warning(f"Missing {label}: `{csv_path}`")
+        return None
+    return pd.read_csv(csv_path)
+
+
+def show_image_safe(image_path: Path, caption: str) -> None:
+    """Display chart safely, showing a warning if missing."""
+    if not image_path.exists():
+        st.warning(f"Missing chart for {caption}: `{image_path}`")
+        return
+    st.image(str(image_path), caption=caption, width="stretch")
+
+
+def render_insights_tab() -> None:
+    """Render Member 4 EDA and Member 2 model evaluation inside expanders."""
+    st.subheader("Dataset & Model Insights")
+
+    with st.expander("Exploratory Data Analysis & Dataset Summary (Member 4)", expanded=True):
+        summary_df = load_csv_safe(ANALYSIS_RESULTS_DIR / "summary.csv", "dataset summary")
+        if summary_df is not None and not summary_df.empty:
+            row = summary_df.iloc[0]
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Total Transactions", f"{int(row['total_transactions']):,}")
+            c2.metric("Genuine", f"{int(row['genuine_count']):,}")
+            c3.metric("Fraud", f"{int(row['fraud_count']):,}")
+            c4.metric("Fraud %", f"{float(row['fraud_percentage']):.4f}%")
+
+        col1, col2 = st.columns(2)
+        with col1:
+            show_image_safe(ANALYSIS_RESULTS_DIR / "fraud_bar_chart.png", "Class Distribution (Log Scale)")
+            show_image_safe(ANALYSIS_RESULTS_DIR / "transaction_types.png", "Transactions by Type")
+        with col2:
+            show_image_safe(ANALYSIS_RESULTS_DIR / "fraud_pie_chart.png", "Genuine vs. Fraud Share")
+            show_image_safe(ANALYSIS_RESULTS_DIR / "fraud_by_type.png", "Fraud Count by Type")
+
+        show_image_safe(ANALYSIS_RESULTS_DIR / "amount_distribution.png", "Amount Distribution (Log Scale)")
+        by_type_df = load_csv_safe(ANALYSIS_RESULTS_DIR / "fraud_by_type.csv", "fraud by type table")
+        if by_type_df is not None:
+            st.dataframe(by_type_df, width="stretch")
+
+    with st.expander("Model Comparison & Evaluation Metrics (Member 2)", expanded=False):
+        results_df = load_csv_safe(EVAL_RESULTS_DIR / "results.csv", "model comparison table")
+        if results_df is not None and not results_df.empty:
+            display_cols = [c for c in ["model", "precision", "recall", "f1", "roc_auc", "pr_auc"] if c in results_df.columns]
+            st.dataframe(results_df[display_cols], width="stretch")
+
+        e1, e2 = st.columns(2)
+        with e1:
+            show_image_safe(EVAL_RESULTS_DIR / "model_comparison.png", "5-Fold CV Model Comparison")
+            show_image_safe(EVAL_RESULTS_DIR / "pr_curve.png", "Precision-Recall Curve")
+        with e2:
+            show_image_safe(EVAL_RESULTS_DIR / "confusion_matrix.png", "Confusion Matrix (Test Split)")
+            show_image_safe(EVAL_RESULTS_DIR / "feature_importance.png", "Feature Importances")
+
+        threshold_df = load_csv_safe(EVAL_RESULTS_DIR / "threshold_table.csv", "threshold table")
+        if threshold_df is not None:
+            st.dataframe(threshold_df, width="stretch")
+
+
 def main() -> None:
-    """Configure single-page Fraud Checker layout and render tabs."""
+    """Configure page layout, header banner, and top navigation tabs."""
     st.set_page_config(
-        page_title="UPI Fraud Checker",
+        page_title="UPI FraudShield",
         page_icon="🛡️",
         layout="wide",
         initial_sidebar_state="collapsed",
@@ -505,8 +556,8 @@ def main() -> None:
     st.markdown(
         """
         <div class="hero-banner">
-            <h1>UPI Transaction Fraud Checker</h1>
-            <p>Check individual transactions or upload a CSV batch for instant fraud risk scoring.</p>
+            <h1>🛡️ UPI FraudShield</h1>
+            <p>Simulated UPI payment screening combining ML risk scoring with domain fraud rules.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -514,16 +565,19 @@ def main() -> None:
 
     model = load_fraud_model(MODEL_PATH)
     if model is None:
-        st.warning(f"Trained model not found at `{MODEL_PATH}`.")
+        st.warning(f"Model file not found at `{MODEL_PATH}`.")
 
-    single_tab, batch_tab = st.tabs(["Single Transaction", "CSV Batch Upload"])
-    with single_tab:
-        render_single_tab(model)
-    with batch_tab:
-        render_batch_tab(model)
-
-    st.divider()
-    st.caption("Prototype trained on simulated PaySim data, not real UPI data.")
+    tab_check, tab_bulk, tab_history, tab_insights = st.tabs(
+        ["Check Payment", "Bulk Check", "History", "Insights"]
+    )
+    with tab_check:
+        render_check_payment_tab(model)
+    with tab_bulk:
+        render_bulk_check_tab(model)
+    with tab_history:
+        render_history_tab()
+    with tab_insights:
+        render_insights_tab()
 
 
 if __name__ == "__main__":

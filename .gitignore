@@ -3,3 +3,9 @@ dataset/
 __pycache__/
 *.py[cod]
 models/test_data.pkl
+member3_interface/predictions.db
+member3_interface/screenshots/
+fraud_predictions.csv
+sample_transactions.csv
+sample_upi_batch.csv
+*.pdf
